@@ -1043,7 +1043,9 @@ partial def elabDoElems1 (doElems : Array DoElem) (cont : DoElemCont) (catchExPo
   else
   let back := doElems.back
   let initCont ← DoElemCont.mkUnit (fun _ => throwError "always replaced")
-  let mkCont el k := { initCont with k }
+  -- Siblings share the block's depth: only nesting within an element counts toward `maxRecDepth`.
+  let base ← MonadRecDepth.getRecDepth
+  let mkCont el k := { initCont with k := MonadRecDepth.withRecDepth base k }
   let init := (back, elabDoElem back cont catchExPostpone)
   let (_, res) := doElems.pop.foldr (init := init) fun el (prev, k) =>
     (el, elabDoElem el (mkCont prev k) catchExPostpone)
