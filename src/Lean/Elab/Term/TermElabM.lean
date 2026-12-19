@@ -201,9 +201,9 @@ structure State where
   mvarArgNames      : MVarIdMap Name := {}
   letRecsToLift     : List LetRecToLift := []
   /--
-  Maps a pending type class problem that got stuck to the metavariables of its goal at that point.
-  `synthesizeSyntheticMVars` does not retry it until one of them, or the instance metavariable itself,
-  is assigned, since type class resolution would get stuck on the same goal again.
+  Maps a stuck type class problem to its goal metavariables and its unassigned instance target,
+  following any aliases. `synthesizeSyntheticMVars` does not retry it until one of them is assigned,
+  since type class resolution would get stuck on the same goal again.
   -/
   stuckTCMVars      : MVarIdMap (Array MVarId × Array LMVarId) := {}
   deriving Inhabited
@@ -1257,8 +1257,12 @@ def hasDerivingHandler (className : Name) : IO Bool := do
 
   If `extraErrorMsg?` is not none, it contains additional information that should be attached
   to type class synthesis failures.
+
+  Run `onStuck` only when instance search is blocked, before checking consistency with any
+  previously assigned instance.
 -/
-def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := none) (extraErrorMsg? : Option MessageData := none): TermElabM Bool := do
+def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := none) (extraErrorMsg? : Option MessageData := none)
+    (onStuck : TermElabM Unit := pure ()) : TermElabM Bool := do
   let extraErrorMsg := extraMsgToMsg extraErrorMsg?
   let instMVarDecl ← getMVarDecl instMVar
   let type := instMVarDecl.type
@@ -1300,7 +1304,9 @@ def synthesizeInstMVarCore (instMVar : MVarId) (maxResultSize? : Option Nat := n
       unless (← isDefEq (mkMVar instMVar) val) do
         throwError "failed to assign synthesized type class instance{indentExpr val}{extraErrorMsg}"
     return true
-  | .undef => return false -- we will try later
+  | .undef =>
+    onStuck
+    return false
   | .none  =>
     if (← read).ignoreTCFailures then
       return false

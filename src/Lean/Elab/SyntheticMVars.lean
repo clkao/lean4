@@ -77,10 +77,10 @@ private def resumePostponed (savedContext : SavedContext) (stx : Syntax) (mvarId
 /--
   Similar to `synthesizeInstMVarCore`, but makes sure that `instMVar` local context and instances
   are used. It also logs any error message produced. -/
-private def synthesizePendingInstMVar (instMVar : MVarId) (extraErrorMsg? : Option MessageData := none): TermElabM Bool :=
+private def synthesizePendingInstMVar (instMVar : MVarId) (onStuck : TermElabM Unit) (extraErrorMsg? : Option MessageData := none): TermElabM Bool :=
   instMVar.withContext do
     try
-      synthesizeInstMVarCore instMVar (extraErrorMsg? := extraErrorMsg?)
+      synthesizeInstMVarCore instMVar (extraErrorMsg? := extraErrorMsg?) (onStuck := onStuck)
     catch
       | ex@(.error ..) => logException ex; return true
       | _              => unreachable!
@@ -88,22 +88,22 @@ private def synthesizePendingInstMVar (instMVar : MVarId) (extraErrorMsg? : Opti
 /-- Returns `true` if `instMVar` got stuck before and none of the metavariables it was blocked on has been assigned since. -/
 private def isStuckTCUnchanged (instMVar : MVarId) : TermElabM Bool := do
   let some (mvarIds, levelMVarIds) := (← get).stuckTCMVars.get? instMVar | return false
-  if (← instMVar.isAssigned) then return false
   if (← mvarIds.anyM fun mvarId => return (← mvarId.isAssigned) || (← mvarId.isDelayedAssigned)) then return false
   if (← levelMVarIds.anyM isLevelMVarAssigned) then return false
   return true
 
 /--
 Records the metavariables `instMVar`'s goal is blocked on. We only record when they are the only
-input that can change, i.e., the instance metavariable is unassigned and the local instances contain
-no metavariables.
+input that can change: the instance is an unassigned metavariable (possibly through aliases), and
+the local instances contain no metavariables.
 -/
 private def recordStuckTC (instMVar : MVarId) : TermElabM Unit := instMVar.withContext do
-  if (← instMVar.isAssigned) || (← read).ignoreTCFailures then return
+  let inst ← instantiateMVars (mkMVar instMVar)
+  if !inst.isMVar || (← read).ignoreTCFailures then return
   for localInst in (← getLocalInstances) do
     if (← instantiateMVars (← inferType localInst.fvar)).hasMVar then return
   let type ← instantiateMVars (← instMVar.getType)
-  let mvarIds ← getMVars type
+  let mvarIds := (← getMVars type).push inst.mvarId!
   let levelMVarIds := (collectLevelMVars {} type).result
   modify fun s => { s with stuckTCMVars := s.stuckTCMVars.insert instMVar (mvarIds, levelMVarIds) }
 
@@ -485,6 +485,11 @@ register_builtin_option backward.proofsInPublic : Bool := {
     its `warn` sub-option are enabled, additional warnings from private accesses."
 }
 
+register_builtin_option maxSynthPendingRounds : Nat := {
+  defValue := 10000
+  descr := "maximum number of rounds for synthesizing pending metavariables"
+}
+
 mutual
 
   /--
@@ -566,9 +571,8 @@ mutual
     match mvarSyntheticDecl.kind with
     | .typeClass extraErrorMsg? =>
       if (← isStuckTCUnchanged mvarId) then return false
-      if (← synthesizePendingInstMVar mvarId extraErrorMsg?) then
+      if (← synthesizePendingInstMVar mvarId (recordStuckTC mvarId) extraErrorMsg?) then
         return true
-      recordStuckTC mvarId
       return false
     | .coe _header? expectedType e _f? _ => mvarId.withContext do
       if (← withDefault do isDefEq (← inferType e) expectedType) then
@@ -636,12 +640,16 @@ mutual
     Remark: we set `ignoreStuckTC := true` when elaborating `simp` arguments. Then,
     pending TC problems become implicit parameters for the simp theorem.
   -/
-  partial def synthesizeSyntheticMVars (postpone := PostponeBehavior.yes) (ignoreStuckTC := false) : TermElabM Unit := do
-    let rec loop (_ : Unit) : TermElabM Unit := do
-      withRef (← getSomeSyntheticMVarsRef) <| withIncRecDepth do
+  partial def synthesizeSyntheticMVars (postpone := PostponeBehavior.yes) (ignoreStuckTC := false) : TermElabM Unit := withIncRecDepth do
+    let maxRounds := maxSynthPendingRounds.get (← getOptions)
+    let rec loop (round : Nat) : TermElabM Unit := do
+      withRef (← getSomeSyntheticMVarsRef) do
         unless (← get).pendingMVars.isEmpty do
+          if round >= maxRounds then
+            throwError "maximum number of pending metavariable synthesis rounds ({maxRounds}) has been reached\n\
+              use `set_option maxSynthPendingRounds <num>` to increase the limit"
           if ← synthesizeSyntheticMVarsStep (postponeOnError := false) (runTactics := false) then
-            loop ()
+            loop (round + 1)
           else if postpone != .yes then
             /- Resume pending metavariables with "elaboration postponement" disabled.
                We postpone elaboration errors in this step by setting `postponeOnError := true`.
@@ -660,16 +668,16 @@ mutual
                By disabling postponement, we are essentially giving up the opportunity of learning `x`s type
                and assume it does not have implicit and/or auto arguments. -/
             if ← withoutPostponing <| synthesizeSyntheticMVarsStep (postponeOnError := true) (runTactics := false) then
-              loop ()
+              loop (round + 1)
             else if ← synthesizeUsingDefault then
-              loop ()
+              loop (round + 1)
             else if ← withoutPostponing <| synthesizeSyntheticMVarsStep (postponeOnError := false) (runTactics := false) then
-              loop ()
+              loop (round + 1)
             else if ← synthesizeSyntheticMVarsStep (postponeOnError := false) (runTactics := true) then
-              loop ()
+              loop (round + 1)
             else if postpone == .no then
               reportStuckSyntheticMVars ignoreStuckTC
-    loop ()
+    loop 0
     if postpone == .no then
      processPostponedUniverseConstraints
 end
